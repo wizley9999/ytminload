@@ -53,6 +53,7 @@ static id RetAccessGroup(id self, SEL _cmd) {
 static const char *const kNeeds[][2] = {
     {"YTIElementRenderer", "hasCompatibilityOptions"},
     {"YTIElementRenderer", "compatibilityOptions"},
+    {"YTIElementRenderer", "elementData"},
     {"YTIElementRendererCompatibilityOptions", "hasAdLoggingData"},
     {"YTIItemSectionSupportedRenderers", "hasAdSlotRenderer"},
     {"YTIItemSectionSupportedRenderers", "hasElementRenderer"},
@@ -87,12 +88,22 @@ static BOOL RemoveAds(NSMutableArray *items, AdTest isAd) {
     return all;
 }
 
+static IMP origElementData;
+
+// Ads without compatibility options (the two-card sponsored grid in search) are recognized by the ad
+// click-tracking command (field 445279784, carrying the aclk URLs) in their Elements payload.
+static BOOL HasAdClickTracking(NSObject *e) {
+    static const unsigned char tag[] = {0xc2, 0xe2, 0xcd, 0xa2, 0x0d};  // field 445279784, wire type 2
+    NSData *data = origElementData ? ((id (*)(id, SEL))origElementData)(e, @selector(elementData)) : nil;
+    return data.length && memmem(data.bytes, data.length, tag, sizeof tag);
+}
+
 static BOOL IsAdElement(NSObject *e) {
-    return e.hasCompatibilityOptions && e.compatibilityOptions.hasAdLoggingData;
+    if (e.hasCompatibilityOptions) return e.compatibilityOptions.hasAdLoggingData;
+    return HasAdClickTracking(e);
 }
 
 // Last line of defense: an ad element still in a list draws nothing, leaving a blank.
-static IMP origElementData;
 static id ElementData(NSObject *self, SEL _cmd) {
     if (IsAdElement(self)) return nil;
     return ((id (*)(id, SEL))origElementData)(self, _cmd);
