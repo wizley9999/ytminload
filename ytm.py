@@ -215,43 +215,55 @@ class MachO:
 
 
 def objc_index(lines):
-    """classes.txt lines to (per-class '-sel'/'+sel' sets, superclasses, protocol names)"""
+    """classes.txt lines to ({class: {'-sel'/'+sel': type encoding}}, superclasses, protocol names)"""
     members, supers, protocols, cur = {}, {}, set(), None
     for line in lines:
         if line.startswith('@class '):
             p = line.split()
             cur = p[1]
             supers[cur] = p[3]
-            members.setdefault(cur, set())
+            members.setdefault(cur, {})
         elif line.startswith('@category '):
             cur = line.split()[1]
-            members.setdefault(cur, set())
+            members.setdefault(cur, {})
         elif line.startswith('@protocol '):
             protocols.add(line.split()[1])
             cur = None
         elif cur and line[:4] in ('  - ', '  + '):
-            members[cur].add(line[2] + line.split()[1])
+            p = line.split()
+            members[cur][line[2] + p[1]] = p[2] if len(p) > 2 else ''
         elif cur and line.startswith('  @property '):
-            members[cur].add('-' + line.split()[1])
+            p = line.split()
+            members[cur].setdefault('-' + p[1], p[2] if len(p) > 2 else '')
     return members, supers, protocols
 
 
+def return_type(enc):
+    """First type code of a method type encoding, or of a property attribute string (T...)."""
+    return (enc[1:] if enc.startswith('T') else enc.lstrip('rnNoORV'))[:1]
+
+
 def tweak_targets():
-    """Tweak.mm hook rows [(group, class, selector, is_class_method)] and kNeeds [(class, selector)]"""
-    row = re.compile(r'\{"(\w+)",\s*"([^"]+)",\s*\(IMP\)\w+(?:,\s*(true|false))?(?:,\s*&\w+)?\}')
+    """Tweak.mm hook rows [(group, class, selector, is_class_method, imp)], kNeeds [(class, selector)]
+    and {function: C return type} for the functions Tweak.mm defines."""
+    row = re.compile(r'\{"(\w+)",\s*"([^"]+)",\s*\(IMP\)(\w+)(?:,\s*(true|false))?(?:,\s*&\w+)?\}')
     need = re.compile(r'\{"(\w+)",\s*"([^"]+)"\}')
     group_re = re.compile(r'//\s*([ABCIL])\.\s')
-    rows, needs, group = [], [], '?'
+    func = re.compile(r'^static (\w+) (\w+)\(')
+    rows, needs, rets, group = [], [], {}, '?'
     for line in open(TWEAK, encoding='utf-8'):
         g = group_re.search(line)
         if g:
             group = g.group(1)
+        f = func.match(line)
+        if f:
+            rets[f.group(2)] = f.group(1)
         r = row.search(line)
         if r:
-            rows.append((group, r.group(1), r.group(2), r.group(3) == 'true'))
+            rows.append((group, r.group(1), r.group(2), r.group(4) == 'true', r.group(3)))
         elif need.search(line):
             needs.append(need.search(line).groups())
-    return rows, needs
+    return rows, needs, rets
 
 
 def open_ipa(path):
@@ -269,6 +281,10 @@ def sha256(path):
         for chunk in iter(lambda: f.read(1 << 20), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+# Type codes a hooked method may return for each C return type of the function that replaces it.
+RET_TYPES = {'BOOL': 'Bc', 'NSUInteger': 'QqLlIi', 'id': '@', 'void': 'v'}
 
 
 def check(ipa):
@@ -307,26 +323,35 @@ def check(ipa):
             cls = supers.get(cls)
         return None if cls not in members and cls not in (None, '-') else False
 
-    def target(cls, sel, meta, need_call):
+    def encoding(cls, key):
+        while key not in members[cls]:
+            cls = supers[cls]
+        return members[cls][key]
+
+    def target(cls, sel, meta, need_call, imp=None):
         if cls not in members:
             return False, 'class missing' + (' (only a protocol)' if cls in protocols else '')
-        found = lookup(cls, ('+' if meta else '-') + sel)
+        key = ('+' if meta else '-') + sel
+        found = lookup(cls, key)
         if found is None:
             return None, 'inherited from a system class, cannot verify'
         if not found:
             other = lookup(cls, ('-' if meta else '+') + sel)
             return False, 'method missing' + (' (+/- kind is reversed)' if other else '')
+        ctype, rt = rets.get(imp), return_type(encoding(cls, key))
+        if rt and rt not in RET_TYPES.get(ctype, rt):
+            return False, f'returns {rt!r} but {imp} returns {ctype}'
         if need_call and sel not in called:
             return None, 'app code never calls it (selrefs), may have no effect'
         return True, ''
 
-    rows, needs = tweak_targets()
+    rows, needs, rets = tweak_targets()
     print(f'[hook rows: {len(rows)}]')
     if not rows:
         report(False, 'no hook rows parsed from Tweak.mm (check the row format)')
     groups = {}
-    for group, cls, sel, meta in rows:
-        ok, why = target(cls, sel, meta, True)
+    for group, cls, sel, meta, imp in rows:
+        ok, why = target(cls, sel, meta, True, imp)
         groups.setdefault(group, []).append(ok)
         if ok is not True:
             report(False, f"{group} {cls} {'+' if meta else '-'}{sel}: {why}", warn=ok is None)
